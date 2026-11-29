@@ -125,7 +125,7 @@ def main():
     for k, task in enumerate(tasks):
         t0 = time.time()
         pool = start_pool(args.pool_size, seed=POOL_BASE[task] + 100_000 * args.seed, workers=args.pool_workers, task=task,
-                          path=Path(f"runs/warp_pool_{task}_{args.pool_size}_{args.seed}.npz"))
+                          path=Path(f"runs/warp_pool_v3_{task}_{args.pool_size}_{args.seed}.npz"))
         print(f"start pool {task}: {len(pool['qpos'])} starts ({time.time() - t0:.0f} s)", flush=True)
         envs.append(WarpFamilyEnv(args.num_envs // len(tasks), pool, device=args.device, seed=args.seed + 1000 * k, task=task))
     env = envs[0] if len(envs) == 1 else MixedEnv(envs)

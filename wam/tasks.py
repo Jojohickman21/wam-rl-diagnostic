@@ -252,7 +252,29 @@ class TaskEnv(CloseCabinetEnv):
         self.model.geom_size[self.box_geom] = half
         self.model.geom_rbound[self.box_geom] = np.linalg.norm(half)
         self.model.geom_aabb[self.box_geom] = np.concatenate([np.zeros(3), half])
+        self._refresh_bvh()
         return azimuth, home_yaw
+
+    def _refresh_bvh(self):
+        """Refit the collision tree of the bodies whose geoms a family resized. C MuJoCo culls contacts with bvh_aabb,
+        fixed at compile time, so without this whatever sticks out past the compiled size is not solid (the v2 bug,
+        log.md 2026-11-29)."""
+        m = self.model
+        rot = np.zeros(9)
+        for body in {int(m.geom_bodyid[g]) for g in self.family_geoms}:
+            mujoco.mju_quat2Mat(rot, m.body_iquat[body])
+            to_body = rot.reshape(3, 3).T.copy()
+            lo, hi = {}, {}
+            for g in range(m.body_geomadr[body], m.body_geomadr[body] + m.body_geomnum[body]):
+                mujoco.mju_quat2Mat(rot, m.geom_quat[g])
+                r, aabb = rot.reshape(3, 3), m.geom_aabb[g].ravel()
+                centre = to_body @ (m.geom_pos[g] + r @ aabb[:3] - m.body_ipos[body])
+                half = np.abs(to_body @ r) @ aabb[3:]
+                lo[g], hi[g] = centre - half, centre + half
+            for node in range(m.body_bvhadr[body], m.body_bvhadr[body] + m.body_bvhnum[body]):
+                inside = [int(m.bvh_nodeid[node])] if m.bvh_nodeid[node] >= 0 else list(lo)
+                low, high = np.min([lo[g] for g in inside], 0), np.max([hi[g] for g in inside], 0)
+                m.bvh_aabb[node] = np.concatenate([(low + high) / 2, (high - low) / 2])
 
     def _draw_hinge_family(self):
         """Reflected T0 (see TASKS["H"]): new half-width w and half-height h for door and carcass, the cabinet and its
@@ -266,6 +288,7 @@ class TaskEnv(CloseCabinetEnv):
             m.geom_size[geom], m.geom_pos[geom] = size, pos
             m.geom_rbound[geom] = np.linalg.norm(size)
             m.geom_aabb[geom] = np.concatenate([np.zeros(3), size])
+        self._refresh_bvh()
         m.jnt_axis[self.joint_ids[0]] = (0.0, 0.0, 1.0)
         spread = m.body_pos[self.fixture_body][:2] - self.cabinet_home[:2]
         x, y = self.cabinet_home[0] + spread[0], -(self.cabinet_home[1] + spread[1])

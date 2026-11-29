@@ -4,7 +4,7 @@ The C env (MuJoCo >= 4) runs family F with G3's setup, driven by a trained G3 po
 SNAPSHOT_EVERY-th step the full C state is copied into one Warp world, both take the same action, and the next
 observation, reward terms, contact gate and termination are compared. Runs on the Warp device given.
 
-    python scripts/warp/parity.py [episodes] [policy seed] [device] [task]
+    python scripts/warp/parity.py [episodes] [policy seed] [device] [task] [exp] [env kwarg=value ...]
 """
 import glob
 import sys
@@ -23,9 +23,12 @@ episodes = int(sys.argv[1]) if len(sys.argv) > 1 else 48
 policy_seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 device = sys.argv[3] if len(sys.argv) > 3 else "cpu"
 task = sys.argv[4] if len(sys.argv) > 4 else "F"
+kwargs = dict(arg.split("=") for arg in sys.argv[6:])  # e.g. ramp_targets=1
+kwargs = {k: float(v) for k, v in kwargs.items()}
 SNAPSHOT_EVERY = 15
 
-path = glob.glob(f"runs/WamFamilyContactFK-v0__train_ppo__{policy_seed}__*/train_ppo.cleanrl_model")[0]
+exp = sys.argv[5] if len(sys.argv) > 5 else "train_ppo"
+path = glob.glob(f"runs/WamFamilyContactFK-v0__{exp}__{policy_seed}__*/{exp}.cleanrl_model")[0]
 weights = torch.load(path, map_location="cpu", weights_only=True)
 actor = nn.Sequential(nn.Linear(46, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh(), nn.Linear(64, 4))
 actor.load_state_dict({k[len("actor_mean."):]: v for k, v in weights.items() if k.startswith("actor_mean.")})
@@ -34,7 +37,7 @@ w = stats["count"][:, None]
 mean = (w * stats["mean"]).sum(0) / w.sum()
 var = (w * (stats["var"] + (stats["mean"] - mean) ** 2)).sum(0) / w.sum()
 
-c = TaskEnv(task=task, conditioning="contact_fk")
+c = TaskEnv(task=task, conditioning="contact_fk", **kwargs)
 g, j = c.family_geoms, c.joint_ids[0]
 snaps = []
 for e in range(episodes):
@@ -65,7 +68,7 @@ for e in range(episodes):
 n = len(snaps)
 print(f"{n} snapshot states from {episodes} episodes")
 
-wenv = WarpFamilyEnv(n, start_pool(4, seed=30_000, task=task), device=device, task=task)
+wenv = WarpFamilyEnv(n, start_pool(4, seed=30_000, task=task), device=device, task=task, **kwargs)
 wenv.reset()
 T = lambda key: torch.as_tensor(np.array([s[key] for s in snaps]), dtype=torch.float32, device=wenv.device)
 wenv.qpos.copy_(T("qpos")), wenv.qvel.copy_(T("qvel")), wenv.qacc_warmstart.copy_(T("warm"))
@@ -142,6 +145,7 @@ for s in snaps:
     c.model.geom_friction[c.object_geom] = s["friction"]
     c.model.geom_size[g], c.model.geom_pos[g], c.model.geom_rbound[g] = s["geom_size"], s["geom_pos"], s["geom_rbound"]
     c.model.geom_aabb[g] = s["geom_aabb"].reshape(len(g), 6)
+    c._refresh_bvh()
     c.model.jnt_axis[j] = s["jnt_axis"]
     mujoco.mj_resetData(c.model, fresh)
     fresh.qpos[:], fresh.qvel[:], fresh.qacc_warmstart[:], fresh.ctrl[:] = s["qpos"], s["qvel"], s["warm"], s["ctrl_after"]
