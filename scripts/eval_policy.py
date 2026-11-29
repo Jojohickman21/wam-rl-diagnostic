@@ -67,19 +67,32 @@ def frozen(obs):
     return np.clip((obs - mean) / np.sqrt(var + 1e-8), -10, 10).astype(np.float32)
 
 
+u = raw.unwrapped
+
+
+def on_plate():
+    """The tray object's position on the plate, in the plane of its surface."""
+    return (u._plate_frame().T @ (u.data.geom_xpos[u.object_geom] - u.data.geom_xpos[u.plate_geom]))[:2]
+
+
 rows = []
 raw_obs, _ = raw.reset(seed=50_000 + seed)
+start, slip = on_plate(), 0.0
 while len(rows) < episodes:
     with torch.no_grad():
         x = torch.tensor(frozen(raw_obs))[None]
         action = agent.actor_mean(x) if deterministic else agent.get_action_and_value(x)[0]
     raw_obs, _, terminated, truncated, info = raw.step(np.clip(action[0].numpy(), -1, 1))
+    slip = max(slip, np.linalg.norm(on_plate() - start))
     if terminated or truncated:
         rows.append((info["task/success"], info["task/valid_fraction"], info["task/spill"],
-                     float(truncated and not terminated), info["task/distance_norm"]))
+                     float(truncated and not terminated), info["task/distance_norm"], slip))
         raw_obs, _ = raw.reset()
+        start, slip = on_plate(), 0.0
 v = np.array(rows)
 won = v[:, 0] > 0
 print(f"{train_env} seed {seed}{' (mean action)' if deterministic else ''} on {task} (yaw ±{yaw_spread:.0f}°, {episodes} episodes): "
-      f"success {won.mean():.3f} | valid fraction of successes {v[won, 1].mean() if won.any() else float('nan'):.3f} "
+      f"success {won.mean():.3f} | forearm-only {np.mean(won & (v[:, 1] >= 0.9)):.3f} "
+      f"| peak slip of successes (mm) median {1000 * np.median(v[won, 5]) if won.any() else float('nan'):.1f} "
+      f"p90 {1000 * np.percentile(v[won, 5], 90) if won.any() else float('nan'):.1f} | valid fraction of successes {v[won, 1].mean() if won.any() else float('nan'):.3f} "
       f"| spill {v[:, 2].mean():.3f} | timeout {v[:, 3].mean():.3f} | final distance (normalised) median {np.median(v[:, 4]):.2f}")
