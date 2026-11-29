@@ -51,7 +51,8 @@ def parse():
     p.add_argument("--max-std", type=float, default=0.0,
                    help="cap on the policy's action std (0: none). With actions clipped to [-1, 1] the entropy bonus "
                         "otherwise inflates std at no cost (W1 reached 5-10)")
-    p.add_argument("--tasks", default="F", help="comma-separated training families, worlds split evenly (F, H)")
+    p.add_argument("--tasks", default="F", help="training families joined by '+' (or ','), worlds split evenly: F, H, F+H. "
+                   "Use '+' under sbatch: --export splits on commas")
     p.add_argument("--pool-size", type=int, default=20_000)
     p.add_argument("--pool-workers", type=int, default=4, help="processes drawing the start pool (cached per seed)")
     p.add_argument("--device", default="cuda:0")
@@ -116,7 +117,8 @@ def main():
         print(f"{run} already finished", flush=True)
         return
     run.mkdir(parents=True, exist_ok=True)
-    tasks = args.tasks.split(",")
+    tasks = args.tasks.replace(",", "+").split("+")
+    print(f"training tasks: {tasks}", flush=True)
     assert args.num_envs % len(tasks) == 0, "num_envs must split evenly over the tasks"
     POOL_BASE = {"F": 1_000_000, "H": 2_000_000}  # reset seeds disjoint from evaluation (50,000 + seed chains)
     envs = []
