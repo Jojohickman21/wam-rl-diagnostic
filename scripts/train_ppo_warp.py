@@ -48,9 +48,10 @@ def parse():
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
     p.add_argument("--hidden", type=int, default=64)
-    p.add_argument("--max-std", type=float, default=0.0,
-                   help="cap on the policy's action std (0: none). With actions clipped to [-1, 1] the entropy bonus "
-                        "otherwise inflates std at no cost (W1 reached 5-10)")
+    p.add_argument("--fixed-std", type=float, default=0.0,
+                   help="constant action std (0: learned from 1). With actions clipped to [-1, 1] the entropy bonus "
+                        "otherwise inflates std at no cost (W1 reached 5-10). W2a/W2b's --max-std 0.5 was in effect this")
+    p.add_argument("--accel-weight", type=float, default=0.0, help="TaskEnv's accel_weight")
     p.add_argument("--tasks", default="F", help="training families joined by '+' (or ','), worlds split evenly: F, H, F+H. "
                    "Use '+' under sbatch: --export splits on commas")
     p.add_argument("--pool-size", type=int, default=20_000)
@@ -69,22 +70,21 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
 class Agent(nn.Module):
     """train_ppo.py's Agent, with the hidden width as a parameter (64 there)."""
 
-    def __init__(self, obs_dim, act_dim, hidden=64, max_std=None):
+    def __init__(self, obs_dim, act_dim, hidden=64, fixed_std=None):
         super().__init__()
-        self.max_logstd = float(np.log(max_std)) if max_std else None
         self.critic = nn.Sequential(layer_init(nn.Linear(obs_dim, hidden)), nn.Tanh(), layer_init(nn.Linear(hidden, hidden)),
                                     nn.Tanh(), layer_init(nn.Linear(hidden, 1), std=1.0))
         self.actor_mean = nn.Sequential(layer_init(nn.Linear(obs_dim, hidden)), nn.Tanh(), layer_init(nn.Linear(hidden, hidden)),
                                         nn.Tanh(), layer_init(nn.Linear(hidden, act_dim), std=0.01))
-        self.actor_logstd = nn.Parameter(torch.zeros(1, act_dim))
+        self.actor_logstd = nn.Parameter(torch.full((1, act_dim), float(np.log(fixed_std)) if fixed_std else 0.0),
+                                         requires_grad=not fixed_std)
 
     def get_value(self, x):
         return self.critic(x)
 
     def get_action_and_value(self, x, action=None):
         mean = self.actor_mean(x)
-        logstd = self.actor_logstd if self.max_logstd is None else self.actor_logstd.clamp(max=self.max_logstd)
-        probs = Normal(mean, torch.exp(logstd.expand_as(mean)))
+        probs = Normal(mean, torch.exp(self.actor_logstd.expand_as(mean)))
         if action is None:
             action = probs.sample()
         return action, probs.log_prob(action).sum(1), probs.entropy().sum(1), self.critic(x)
@@ -127,11 +127,12 @@ def main():
         pool = start_pool(args.pool_size, seed=POOL_BASE[task] + 100_000 * args.seed, workers=args.pool_workers, task=task,
                           path=Path(f"runs/warp_pool_v3_{task}_{args.pool_size}_{args.seed}.npz"))
         print(f"start pool {task}: {len(pool['qpos'])} starts ({time.time() - t0:.0f} s)", flush=True)
-        envs.append(WarpFamilyEnv(args.num_envs // len(tasks), pool, device=args.device, seed=args.seed + 1000 * k, task=task))
+        envs.append(WarpFamilyEnv(args.num_envs // len(tasks), pool, device=args.device, seed=args.seed + 1000 * k, task=task,
+                                  accel_weight=args.accel_weight))
     env = envs[0] if len(envs) == 1 else MixedEnv(envs)
     obs_dim, act_dim = 46, 4
-    agent = Agent(obs_dim, act_dim, args.hidden, args.max_std or None).to(device)
-    optimizer = torch.optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
+    agent = Agent(obs_dim, act_dim, args.hidden, args.fixed_std or None).to(device)
+    optimizer = torch.optim.Adam([p for p in agent.parameters() if p.requires_grad], lr=args.learning_rate, eps=1e-5)
     obs_rms, ret_rms = RunningMeanStd(obs_dim, device), RunningMeanStd((), device)
     returns_acc = torch.zeros(args.num_envs, device=device, dtype=torch.float64)
 
@@ -256,7 +257,7 @@ def main():
                 optimizer.step()
 
         sps = int((global_step - start_step) / (time.time() - start))
-        std = agent.actor_logstd.exp().detach().clamp(max=args.max_std or float("inf"))
+        std = agent.actor_logstd.exp().detach()
         n = max(ended["n"], 1)
         row = [it, global_step, sps, ended["n"], ended["success"] / n, ended["spill"] / n, ended["timeout"] / n,
                ended["valid"] / max(ended["success"], 1), float(std.min()), float(std.mean()), float(entropy.mean().detach()),
