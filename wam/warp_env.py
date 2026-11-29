@@ -119,8 +119,8 @@ def start_pool(n, seed, path=None, workers=1, task="F"):
 
 
 class WarpFamilyEnv:
-    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True):
-        self.ramp_targets = ramp_targets
+    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True, accel_weight=0.0):
+        self.ramp_targets, self.accel_weight = ramp_targets, accel_weight
         self.n, self.device, self.task = nworld, torch.device(device), task
         c = TaskEnv(task=task, conditioning="contact_fk")
         c.reset(seed=0)
@@ -203,6 +203,7 @@ class WarpFamilyEnv:
         z = lambda *s: torch.zeros(n, *s, device=dev)
         self.q_target, self.last_action, self.goal = z(7), z(7), z()
         self.steps = torch.zeros(n, dtype=torch.long, device=dev)
+        self.point_velocity = z(3)
         self.start_distance, self.closing, self.valid_closing, self.link_distance = z(), z(), z(), z()
 
     # ---------- geometry ----------
@@ -277,6 +278,12 @@ class WarpFamilyEnv:
         radial = (offset - height[:, None] * up).norm(dim=-1)
         return (radial > PLATE_RADIUS) | (height <= 0.0) | (height >= 0.1)
 
+    def _object_point_velocity(self):
+        """TaskEnv._object_point_velocity: joint axes 1-7 and anchors give the point's Jacobian."""
+        point = self.geom_xpos[:, self.ids["plate"]] + (PLATE_HALF_THICKNESS + OBJECT_HALF_HEIGHT) * self._plate_up()
+        columns = torch.cross(self.xaxis[:, :7], point[:, None] - self.xanchor[:, :7], dim=2)
+        return (columns * self.qvel[:, :7, None]).sum(1)
+
     # ---------- observation ----------
 
     def _obs(self):
@@ -331,6 +338,7 @@ class WarpFamilyEnv:
         self._kinematics()
         self.start_distance[idx] = self._distance()[idx]
         self.link_distance[idx] = self._link_distance()[idx]
+        self.point_velocity[idx] = self._object_point_velocity()[idx]
 
     def reset(self):
         self.reset_worlds(torch.ones(self.n, dtype=torch.bool, device=self.device))
@@ -413,6 +421,11 @@ class WarpFamilyEnv:
                   - W_WRONG * (wrong > 0)
                   - W_FORCE * ((allowed + wrong - F_MAX).clamp(min=0) / F_MAX).clamp(max=1.0)
                   - W_ENERGY * (self.qfrc_actuator[:, :7] * self.qvel[:, :7]).abs().sum(1))
+        velocity = self._object_point_velocity()
+        accel, up = (velocity - self.point_velocity) / (FRAME_SKIP * self.c.model.opt.timestep), self._plate_up()
+        self.point_velocity = velocity
+        accel_term = -self.accel_weight * (accel - (accel * up).sum(1, keepdim=True) * up).norm(dim=1) / 9.81
+        reward = reward + accel_term
         success = distance < self.tol
         earned = (self.valid_closing / (self.start_distance - distance).clamp(min=1e-9)).clamp(max=1.0)
         spill = ~success & self._spilled()
@@ -429,7 +442,8 @@ class WarpFamilyEnv:
         truncated = ~terminated & (self.steps >= EPISODE_STEPS)
         valid_fraction = torch.where(self.closing > 1e-6, self.valid_closing / self.closing.clamp(min=1e-9), torch.zeros_like(self.closing))
         info = {"success": success, "spill": spill, "timeout": truncated, "nonfinite": nonfinite, "valid_fraction": valid_fraction,
-                "distance_norm": distance / self.range, "forces": forces}
+                "distance_norm": distance / self.range, "forces": forces,
+                "accel_term": accel_term}
         done = terminated | truncated
         obs = self._obs()  # before any reset: same (start-of-last-substep) kinematics as C's observation
         if done.any():

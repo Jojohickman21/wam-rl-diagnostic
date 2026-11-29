@@ -92,7 +92,7 @@ class TaskEnv(CloseCabinetEnv):
     def __init__(self, task="T0", render_mode=None, gated=True, start_spread=0.5,
                  cabinet_spread=(0.1, np.radians(20)), tray_object=True, observe_object=False,
                  energy_penalty=True, wrist_leveler=True, outcome_reward=False, labels=None,
-                 conditioning="descriptor", family=None, ramp_targets=True):
+                 conditioning="descriptor", family=None, ramp_targets=True, accel_weight=0.0):
         spec_ = dict(TASKS[task])
         if family is not None:  # override parts of the family spec (e.g. a held-out band)
             spec_["family"] = {**spec_["family"], **family}
@@ -114,6 +114,7 @@ class TaskEnv(CloseCabinetEnv):
         self.energy_penalty = energy_penalty
         self.wrist_leveler = wrist_leveler
         self.ramp_targets = ramp_targets  # move ctrl linearly to the new target over the substeps, instead of stepping it
+        self.accel_weight = accel_weight  # per g of in-plate plate acceleration per control step (encoder-derived)
         self.outcome_reward = outcome_reward
         self.leveler_tuck = 0.0
         self.ee_first_fraction, self.ee_start_pool, self.ee_pool, self.ee_first = 0.0, 0, None, False
@@ -504,6 +505,9 @@ class TaskEnv(CloseCabinetEnv):
                 + W_JOINT_VEL * np.sum(self.data.qvel[:7] ** 2)
                 + W_TORQUE * np.sum((self.data.qfrc_actuator[:7] / self.torque_limit) ** 2)
             )
+        if self.accel_weight:
+            accel, up = self.object_point_accel, self._plate_up()
+            terms["accel"] = -self.accel_weight * np.linalg.norm(accel - (accel @ up) * up) / 9.81
         distance = self._distance()
         if distance < self.spec_["tol"]:
             earned = self.valid_closing if self.gated or self.outcome_reward else self.closing

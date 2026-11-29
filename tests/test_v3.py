@@ -80,3 +80,23 @@ def test_ramp_targets(task, monkeypatch):
         line = before + np.arange(1, 21)[:, None] / 20 * (env.q_target - before)
         np.testing.assert_allclose(np.array(seen), line, atol=1e-12)
         np.testing.assert_array_equal(seen[-1], env.q_target)
+
+
+@pytest.mark.parametrize("task", ["F", "H", "T0"])
+def test_accel_penalty_only_changes_the_reward(task):
+    off, on = (TaskEnv(task=task, conditioning="contact_fk", accel_weight=w) for w in (0.0, 0.03))
+    off.reset(seed=5), on.reset(seed=5)
+    rng, total = np.random.default_rng(0), 0.0
+    for _ in range(40):
+        a, before = rng.uniform(-1, 1, 4), on._object_point_velocity()
+        o1, r1, done, _, _ = off.step(a)
+        o2, r2, _, _, _ = on.step(a)
+        up = on._plate_up()
+        accel = (on._object_point_velocity() - before) / 0.02
+        expected = 0.03 * np.linalg.norm(accel - (accel @ up) * up) / 9.81
+        np.testing.assert_array_equal(o1, o2)
+        assert r1 - r2 == pytest.approx(expected, abs=1e-9)
+        total += expected
+        if done:
+            break
+    assert total > 0.01

@@ -54,13 +54,13 @@ for e in range(episodes):
                         fixture_quat=m.body_quat[c.fixture_body].copy(), friction=m.geom_friction[c.object_geom].copy(),
                         geom_size=m.geom_size[g].copy(), geom_pos=m.geom_pos[g].copy(), geom_rbound=m.geom_rbound[g].copy(),
                         geom_aabb=m.geom_aabb[g].reshape(-1, 2, 3).copy(), jnt_axis=m.jnt_axis[j].copy(),
-                        action=a.copy(), returns=dict(c.returns))
+                        action=a.copy(), returns=dict(c.returns), point_velocity=c.object_point_velocity.copy())
         obs, r, term, trunc, info = c.step(a)
         if snap is not None:
             f = [info[f"force/door_{g}"] for g in ("upper", "link4", "link5", "link6", "ee")] + [info["force/scene"]]
             snap.update(ctrl_after=c.data.ctrl.copy(), task_q_next=c.data.qpos[c.qpos_adr[0]], task_v_next=c.data.qvel[c.qvel_adr[0]],
                         obs_next=obs.copy(), reward=r, reach=c.returns["reach"] - snap["returns"]["reach"],
-                        link_next=c.link_distance, gate=sum(f[1:4]) > F_MIN and f[0] + f[4] + f[5] == 0.0,
+                        accel_term=c.returns["accel"] - snap["returns"]["accel"], link_next=c.link_distance, gate=sum(f[1:4]) > F_MIN and f[0] + f[4] + f[5] == 0.0,
                         success=bool(info["task/success"]), spill=bool(info["task/spill"]), term=term)
             snaps.append(snap)
         if term or t == 249:
@@ -85,6 +85,7 @@ wenv.jnt_axis[:, ids["task_j"]] = T("jnt_axis")
 wenv._kinematics()
 link_prev_w = wenv._link_distance().clone()
 wenv.link_distance = link_prev_w.clone()
+wenv.point_velocity = T("point_velocity")
 obs_w, r_w, term_w, trunc_w, info_w = wenv.step(T("action"))
 link_next_w = wenv.link_distance.clone()  # replaced by the reset value for terminal worlds; compared on live worlds only
 
@@ -114,6 +115,9 @@ link_c = T("link_next")
 err = (link_next_w - link_c)[live].abs()
 print(f"5. reach distance |Δ| (live): median {err.median().item() * 1000:.1f} mm, p95 {torch.quantile(err, 0.95).item() * 1000:.1f} mm "
       f"| reach-term |Δ| mean {(reach_w - reach_c)[live].abs().mean().item():.4f}, p95 {torch.quantile((reach_w - reach_c)[live].abs(), 0.95).item():.4f}")
+
+da = (info_w["accel_term"] - T("accel_term")).abs()
+print(f"   accel term |Δ| p99 {torch.quantile(da, 0.99).item():.2e}, max {da.max().item():.2e} (median term {T('accel_term').abs().median().item():.2e})")
 
 # Physics only: same states, same joint targets (C's ctrl after its step), 20 Warp substeps, no env code involved.
 import mujoco_warp as mjw  # noqa: E402

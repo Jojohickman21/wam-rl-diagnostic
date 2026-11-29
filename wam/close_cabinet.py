@@ -67,7 +67,7 @@ PLATE_RADIUS, PLATE_HALF_THICKNESS = 0.09, 0.004  # must match the plate geom in
 SLIDE_ANGLE_RANGE = (np.radians(15.0), np.radians(35.0))
 # Below this the arm can pin the cylinder against the floor and crush it 15 mm into it.
 MIN_TRAY_HEIGHT = 0.15  # m, plate centre at reset
-REWARD_TERMS = ("progress", "reach", "wrong", "tilt", "force", "smooth", "energy", "limit", "success", "spill")
+REWARD_TERMS = ("progress", "reach", "wrong", "tilt", "force", "smooth", "energy", "limit", "accel", "success", "spill")
 
 CONTACT_GROUPS = ("upper", "link4", "link5", "link6", "ee")
 BODY_GROUP = {
@@ -527,6 +527,7 @@ class CloseCabinetEnv(gym.Env):
         velocity = self._object_point_velocity()
         accel = (velocity - self.object_point_velocity) / (FRAME_SKIP * self.model.opt.timestep)
         self.object_point_velocity = velocity
+        self.object_point_accel = accel
         up = self._plate_up()
         g_eff = GRAVITY - accel
         pressing = -(g_eff @ up)
