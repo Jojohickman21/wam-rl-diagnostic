@@ -59,3 +59,24 @@ def test_no_penetration_without_contact(task):
                         assert frozenset((k, g)) in found
             if terminated:
                 break
+
+
+@pytest.mark.parametrize("task", ["F", "T0"])
+def test_ramp_targets(task, monkeypatch):
+    env = TaskEnv(task=task, conditioning="contact_fk", ramp_targets=True)
+    env.reset(seed=3)
+    step, seen = mujoco.mj_step, []
+
+    def record(model, data):
+        seen.append(data.ctrl.copy())
+        step(model, data)
+
+    monkeypatch.setattr(mujoco, "mj_step", record)
+    rng = np.random.default_rng(0)
+    for _ in range(30):
+        before = env.q_target.copy()
+        seen.clear()
+        env.step(rng.uniform(-1, 1, 4))
+        line = before + np.arange(1, 21)[:, None] / 20 * (env.q_target - before)
+        np.testing.assert_allclose(np.array(seen), line, atol=1e-12)
+        np.testing.assert_array_equal(seen[-1], env.q_target)

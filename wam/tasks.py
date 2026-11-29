@@ -92,7 +92,7 @@ class TaskEnv(CloseCabinetEnv):
     def __init__(self, task="T0", render_mode=None, gated=True, start_spread=0.5,
                  cabinet_spread=(0.1, np.radians(20)), tray_object=True, observe_object=False,
                  energy_penalty=True, wrist_leveler=True, outcome_reward=False, labels=None,
-                 conditioning="descriptor", family=None):
+                 conditioning="descriptor", family=None, ramp_targets=True):
         spec_ = dict(TASKS[task])
         if family is not None:  # override parts of the family spec (e.g. a held-out band)
             spec_["family"] = {**spec_["family"], **family}
@@ -113,6 +113,7 @@ class TaskEnv(CloseCabinetEnv):
         self.observe_slide_angle = self.observe_object
         self.energy_penalty = energy_penalty
         self.wrist_leveler = wrist_leveler
+        self.ramp_targets = ramp_targets  # move ctrl linearly to the new target over the substeps, instead of stepping it
         self.outcome_reward = outcome_reward
         self.leveler_tuck = 0.0
         self.ee_first_fraction, self.ee_start_pool, self.ee_pool, self.ee_first = 0.0, 0, None, False
@@ -441,6 +442,7 @@ class TaskEnv(CloseCabinetEnv):
     def step(self, action):
         action = np.clip(action, -1.0, 1.0)
         q = self.data.qpos[:7]
+        previous_target = self.q_target
         if self.wrist_leveler:
             arm = np.clip(self.q_target[:4] + ACTION_SCALE * action, q[:4] - MAX_LEAD, q[:4] + MAX_LEAD)
             arm = np.clip(arm, self.ctrl_range[:4, 0], self.ctrl_range[:4, 1])
@@ -455,7 +457,9 @@ class TaskEnv(CloseCabinetEnv):
         distance_before = self._distance()
         forces = np.zeros(len(CONTACT_GROUPS) + 1)
         penetration = 0.0
-        for _ in range(FRAME_SKIP):
+        for k in range(FRAME_SKIP):
+            if self.ramp_targets:
+                self.data.ctrl[:] = previous_target + (k + 1) / FRAME_SKIP * (self.q_target - previous_target)
             mujoco.mj_step(self.model, self.data)
             forces += self._contact_forces()
             if self.data.ncon:

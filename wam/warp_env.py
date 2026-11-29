@@ -63,6 +63,14 @@ def _accumulate_forces(nacon: wp.array(dtype=int), geom: wp.array(dtype=wp.vec2i
         wp.atomic_add(out, worldid[i], column, force[i][0])
 
 
+@wp.kernel
+def _ramp_ctrl(previous: wp.array2d(dtype=float), target: wp.array2d(dtype=float), fraction: float,
+               ctrl: wp.array2d(dtype=float)):
+    """One substep of TaskEnv's ramp_targets."""
+    w, j = wp.tid()
+    ctrl[w, j] = previous[w, j] + fraction * (target[w, j] - previous[w, j])
+
+
 POOL_KEYS = ("qpos", "qvel", "q_target", "goal", "fixture_pos", "fixture_quat", "friction", "geom_size", "geom_pos",
              "geom_rbound", "geom_aabb", "jnt_axis")
 
@@ -111,7 +119,8 @@ def start_pool(n, seed, path=None, workers=1, task="F"):
 
 
 class WarpFamilyEnv:
-    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F"):
+    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True):
+        self.ramp_targets = ramp_targets
         self.n, self.device, self.task = nworld, torch.device(device), task
         c = TaskEnv(task=task, conditioning="contact_fk")
         c.reset(seed=0)
@@ -124,6 +133,8 @@ class WarpFamilyEnv:
             self.contact_ids = wp.array(np.arange(self.d.naconmax, dtype=np.int32), dtype=int)
             self.contact_force = wp.zeros(self.d.naconmax, dtype=wp.spatial_vector)
             self.force_sum = wp.zeros((nworld, len(CONTACT_GROUPS) + 1), dtype=float)
+            self.ramp_from = wp.zeros((nworld, 7), dtype=float)
+            self.ramp_to = wp.zeros((nworld, 7), dtype=float)
             self.group_wp = wp.array(np.asarray(c.geom_group, dtype=np.int32), dtype=int)
             mover_mask = np.zeros(m.ngeom, dtype=np.int32)
             mover_mask[list(c.mover_geoms)] = 1
@@ -138,6 +149,7 @@ class WarpFamilyEnv:
         self.con_force = t(self.contact_force)
         self.ik_qpos, self.ik_xmat, self.ik_xaxis = t(ik.qpos), t(ik.xmat), t(ik.xaxis)
         self.force_sum_t = t(self.force_sum)
+        self.ramp_from_t, self.ramp_to_t = t(self.ramp_from), t(self.ramp_to)
         self.body_pos, self.body_quat, self.geom_friction = t(mw.body_pos), t(mw.body_quat), t(mw.geom_friction)
         self.geom_size, self.geom_rbound, self.geom_aabb = t(mw.geom_size), t(mw.geom_rbound), t(mw.geom_aabb)
         self.geom_pos, self.jnt_axis = t(mw.geom_pos), t(mw.jnt_axis)
@@ -346,7 +358,9 @@ class WarpFamilyEnv:
     def _substeps(self):
         """FRAME_SKIP physics steps with TaskEnv's per-substep contact-force sum (captured as one graph)."""
         self.force_sum.zero_()
-        for _ in range(FRAME_SKIP):
+        for k in range(FRAME_SKIP):
+            if self.ramp_targets:
+                wp.launch(_ramp_ctrl, dim=(self.n, 7), inputs=[self.ramp_from, self.ramp_to, (k + 1) / FRAME_SKIP, self.d.ctrl])
             mjw.step(self.m, self.d)
             mjw.contact_force(self.m, self.d, self.contact_ids, False, self.contact_force)
             wp.launch(_accumulate_forces, dim=self.d.naconmax,
@@ -372,11 +386,13 @@ class WarpFamilyEnv:
     def step(self, action):
         action = action.clamp(-1.0, 1.0)
         q = self.qpos[:, :7].clone()
+        previous_target = self.q_target.clone()
         arm = torch.minimum(torch.maximum(self.q_target[:, :4] + ACTION_SCALE * action, q[:, :4] - MAX_LEAD), q[:, :4] + MAX_LEAD)
         arm = torch.minimum(torch.maximum(arm, self.ctrl_lo[:4]), self.ctrl_hi[:4])
         wrist = self._wrist_targets(arm, q)
         full_action = torch.cat([action, (wrist - self.q_target[:, 4:]) / ACTION_SCALE], 1)
         self.q_target = torch.minimum(torch.maximum(torch.cat([arm, wrist], 1), self.ctrl_lo), self.ctrl_hi)
+        self.ramp_from_t.copy_(previous_target), self.ramp_to_t.copy_(self.q_target)
         self.ctrl.copy_(self.q_target)
 
         distance_before = self._distance()

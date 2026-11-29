@@ -493,7 +493,7 @@ def test_ee_start_pool_is_seeded_and_holds_only_valid_hand_first_starts():
 
 
 def test_task_t0_reproduces_a20_step_for_step():
-    a20, t0 = gym.make("WamCloseCabinetTrayWristLeveler-v0"), gym.make("WamTaskT0-v0")
+    a20, t0 = gym.make("WamCloseCabinetTrayWristLeveler-v0"), gym.make("WamTaskT0-v0", ramp_targets=False)
     a20.reset(seed=4)
     t0.reset(seed=4)
     rng = np.random.default_rng(4)
