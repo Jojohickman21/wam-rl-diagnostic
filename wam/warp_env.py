@@ -36,7 +36,8 @@ collision_convex.MJ_MAX_EPAHORIZON = 64
 EPISODE_STEPS = 250
 REACH_POINTS = 5
 LEVELER_ITERATIONS = 3
-BATCHED = ("body_pos", "body_quat", "geom_friction", "geom_size", "geom_pos", "geom_rbound", "geom_aabb", "jnt_axis")
+BATCHED = ("body_pos", "body_quat", "geom_friction", "geom_size", "geom_pos", "geom_rbound", "geom_aabb", "jnt_axis",
+           "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0")
 
 
 @wp.kernel
@@ -72,7 +73,7 @@ def _ramp_ctrl(previous: wp.array2d(dtype=float), target: wp.array2d(dtype=float
 
 
 POOL_KEYS = ("qpos", "qvel", "q_target", "goal", "fixture_pos", "fixture_quat", "friction", "geom_size", "geom_pos",
-             "geom_rbound", "geom_aabb", "jnt_axis")
+             "geom_rbound", "geom_aabb", "jnt_axis", "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0")
 
 
 def _draw_starts(args):
@@ -91,6 +92,9 @@ def _draw_starts(args):
         rows["geom_size"].append(m.geom_size[g].copy()), rows["geom_pos"].append(m.geom_pos[g].copy())
         rows["geom_rbound"].append(m.geom_rbound[g].copy()), rows["geom_aabb"].append(m.geom_aabb[g].reshape(-1, 2, 3).copy())
         rows["jnt_axis"].append(m.jnt_axis[j].copy())
+        b = env.mover_body
+        rows["body_inertia"].append(m.body_inertia[b].copy()), rows["body_ipos"].append(m.body_ipos[b].copy())
+        rows["dof_invweight0"].append(m.dof_invweight0[m.jnt_dofadr[j]]), rows["body_invweight0"].append(m.body_invweight0[b].copy())
     return {k: np.array(v) for k, v in rows.items()}
 
 
@@ -99,11 +103,6 @@ def start_pool(n, seed, path=None, workers=1, task="F"):
     reset and the per-episode model values. Split over `workers` processes with the same result. Cached at `path`."""
     if path is not None and Path(path).exists():
         pool = dict(np.load(path))
-        if "box_size" in pool:  # pre-H format (F only: one family geom, the slide axis of task_box_x.xml)
-            pool["geom_size"], pool["geom_rbound"] = pool.pop("box_size")[:, None], pool.pop("box_rbound")[:, None]
-            pool["geom_aabb"] = pool.pop("box_aabb")[:, None]
-            pool["geom_pos"] = np.zeros_like(pool["geom_size"])
-            pool["jnt_axis"] = np.tile([1.0, 0.0, 0.0], (len(pool["qpos"]), 1))
         return pool
     seeds = np.arange(seed, seed + n)
     if workers > 1:
@@ -153,6 +152,8 @@ class WarpFamilyEnv:
         self.body_pos, self.body_quat, self.geom_friction = t(mw.body_pos), t(mw.body_quat), t(mw.geom_friction)
         self.geom_size, self.geom_rbound, self.geom_aabb = t(mw.geom_size), t(mw.geom_rbound), t(mw.geom_aabb)
         self.geom_pos, self.jnt_axis = t(mw.geom_pos), t(mw.jnt_axis)
+        self.body_inertia, self.body_ipos = t(mw.body_inertia), t(mw.body_ipos)
+        self.dof_invweight0, self.body_invweight0 = t(mw.dof_invweight0), t(mw.body_invweight0)
 
         dev, f32 = self.device, torch.float32
         as_t = lambda x, dtype=f32: torch.as_tensor(np.asarray(x), dtype=dtype, device=dev)
@@ -333,6 +334,9 @@ class WarpFamilyEnv:
         self.geom_size[rows, g], self.geom_pos[rows, g] = p["geom_size"], p["geom_pos"]
         self.geom_rbound[rows, g], self.geom_aabb[rows, g] = p["geom_rbound"], p["geom_aabb"]
         self.jnt_axis[idx, self.ids["task_j"]] = p["jnt_axis"]
+        mover = self.ids["mover"]
+        self.body_inertia[idx, mover], self.body_ipos[idx, mover] = p["body_inertia"], p["body_ipos"]
+        self.dof_invweight0[idx, self.ids["task_v"]], self.body_invweight0[idx, mover] = p["dof_invweight0"], p["body_invweight0"]
         self.last_action[idx], self.steps[idx] = 0.0, 0
         self.closing[idx], self.valid_closing[idx] = 0.0, 0.0
         self._kinematics()

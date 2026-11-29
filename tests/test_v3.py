@@ -2,7 +2,8 @@ import mujoco
 import numpy as np
 import pytest
 
-from wam.tasks import TaskEnv
+from wam.close_cabinet import add_tray_object
+from wam.tasks import ASSETS, TASKS, TaskEnv
 
 
 def pairs(data):
@@ -100,3 +101,34 @@ def test_accel_penalty_only_changes_the_reward(task):
         if done:
             break
     assert total > 0.01
+
+
+@pytest.mark.parametrize("task", ["F", "H"])
+def test_resized_model_matches_one_compiled_at_that_size(task):
+    env = TaskEnv(task=task, conditioning="contact_fk")
+    m, b = env.model, env.mover_body
+    fixed = {f: getattr(m, f).copy() for f in ("body_mass", "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0")}
+
+    def inertia(model):
+        rot = np.zeros(9)
+        mujoco.mju_quat2Mat(rot, model.body_iquat[b])
+        rot = rot.reshape(3, 3)
+        return rot @ np.diag(model.body_inertia[b]) @ rot.T
+
+    for seed in range(20):
+        env.reset(seed=seed)
+        spec = mujoco.MjSpec.from_file(str(ASSETS / TASKS[task]["scene"]))
+        add_tray_object(spec)
+        for g in env.family_geoms:
+            geom = spec.geom(m.geom(g).name)
+            geom.size, geom.pos = m.geom_size[g], m.geom_pos[g]
+        spec.joint(TASKS[task]["joints"][0]).axis = m.jnt_axis[env.joint_ids[0]]
+        fresh, dof = spec.compile(), m.jnt_dofadr[env.joint_ids[0]]
+        assert m.body_mass[b] == fresh.body_mass[b]
+        np.testing.assert_allclose(m.body_ipos[b], fresh.body_ipos[b], atol=1e-6)
+        np.testing.assert_allclose(inertia(m), inertia(fresh), atol=1e-6)
+        np.testing.assert_allclose(m.dof_invweight0[dof], fresh.dof_invweight0[dof], rtol=1e-6)
+        np.testing.assert_allclose(m.body_invweight0[b], fresh.body_invweight0[b], rtol=1e-6)
+        for name, before in fixed.items():
+            others = [i for i in range(len(before)) if i != (dof if name == "dof_invweight0" else b)]
+            np.testing.assert_allclose(getattr(m, name)[others], before[others], rtol=1e-9, atol=1e-12)

@@ -54,6 +54,8 @@ for e in range(episodes):
                         fixture_quat=m.body_quat[c.fixture_body].copy(), friction=m.geom_friction[c.object_geom].copy(),
                         geom_size=m.geom_size[g].copy(), geom_pos=m.geom_pos[g].copy(), geom_rbound=m.geom_rbound[g].copy(),
                         geom_aabb=m.geom_aabb[g].reshape(-1, 2, 3).copy(), jnt_axis=m.jnt_axis[j].copy(),
+                        body_inertia=m.body_inertia[c.mover_body].copy(), body_ipos=m.body_ipos[c.mover_body].copy(),
+                        dof_invweight0=m.dof_invweight0[m.jnt_dofadr[j]], body_invweight0=m.body_invweight0[c.mover_body].copy(),
                         action=a.copy(), returns=dict(c.returns), point_velocity=c.object_point_velocity.copy())
         obs, r, term, trunc, info = c.step(a)
         if snap is not None:
@@ -82,6 +84,8 @@ fg = wenv.family_geoms
 wenv.geom_size[:, fg], wenv.geom_pos[:, fg] = T("geom_size"), T("geom_pos")
 wenv.geom_rbound[:, fg], wenv.geom_aabb[:, fg] = T("geom_rbound"), T("geom_aabb")
 wenv.jnt_axis[:, ids["task_j"]] = T("jnt_axis")
+wenv.body_inertia[:, ids["mover"]], wenv.body_ipos[:, ids["mover"]] = T("body_inertia"), T("body_ipos")
+wenv.dof_invweight0[:, ids["task_v"]], wenv.body_invweight0[:, ids["mover"]] = T("dof_invweight0"), T("body_invweight0")
 wenv._kinematics()
 link_prev_w = wenv._link_distance().clone()
 wenv.link_distance = link_prev_w.clone()
@@ -129,9 +133,13 @@ fg = wenv.family_geoms
 wenv.geom_size[:, fg], wenv.geom_pos[:, fg] = T("geom_size"), T("geom_pos")
 wenv.geom_rbound[:, fg], wenv.geom_aabb[:, fg] = T("geom_rbound"), T("geom_aabb")
 wenv.jnt_axis[:, ids["task_j"]] = T("jnt_axis")
+wenv.body_inertia[:, ids["mover"]], wenv.body_ipos[:, ids["mover"]] = T("body_inertia"), T("body_ipos")
+wenv.dof_invweight0[:, ids["task_v"]], wenv.body_invweight0[:, ids["mover"]] = T("dof_invweight0"), T("body_invweight0")
 wenv.ctrl.copy_(T("ctrl_after"))
 wenv._kinematics()  # places static geoms after the per-world changes
-for _ in range(FRAME_SKIP):
+for k in range(FRAME_SKIP):
+    if c.ramp_targets:
+        wenv.ctrl.copy_(T("q_target") + (k + 1) / FRAME_SKIP * (T("ctrl_after") - T("q_target")))
     mjw.step(wenv.m, wenv.d)
 dq = (wenv.qpos[:, ids["task_q"]] - T("task_q_next")).abs() / wenv.range
 dv = (wenv.qvel[:, ids["task_v"]] - T("task_v_next")).abs() / wenv.range
@@ -149,11 +157,13 @@ for s in snaps:
     c.model.geom_friction[c.object_geom] = s["friction"]
     c.model.geom_size[g], c.model.geom_pos[g], c.model.geom_rbound[g] = s["geom_size"], s["geom_pos"], s["geom_rbound"]
     c.model.geom_aabb[g] = s["geom_aabb"].reshape(len(g), 6)
-    c._refresh_bvh()
     c.model.jnt_axis[j] = s["jnt_axis"]
+    c._refresh_resized()
     mujoco.mj_resetData(c.model, fresh)
     fresh.qpos[:], fresh.qvel[:], fresh.qacc_warmstart[:], fresh.ctrl[:] = s["qpos"], s["qvel"], s["warm"], s["ctrl_after"]
-    for _ in range(FRAME_SKIP):
+    for k in range(FRAME_SKIP):
+        if c.ramp_targets:
+            fresh.ctrl[:] = s["q_target"] + (k + 1) / FRAME_SKIP * (s["ctrl_after"] - s["q_target"])
         mujoco.mj_step(c.model, fresh)
     cq.append(fresh.qpos[c.qpos_adr[0]]), cv.append(fresh.qvel[c.qvel_adr[0]])
 cdq = (torch.tensor(cq) - T("task_q_next").cpu()).abs() / wenv.range

@@ -123,6 +123,7 @@ class TaskEnv(CloseCabinetEnv):
         self.cabinet_spread = cabinet_spread
         self.renderer = None
         self.ik_data = mujoco.MjData(self.model)
+        self.const_data = mujoco.MjData(self.model)  # scratch for mj_setConst
 
         self.home = self.model.key("home").qpos.copy()
         self.ctrl_range = self.model.actuator_ctrlrange.copy()
@@ -254,8 +255,21 @@ class TaskEnv(CloseCabinetEnv):
         self.model.geom_size[self.box_geom] = half
         self.model.geom_rbound[self.box_geom] = np.linalg.norm(half)
         self.model.geom_aabb[self.box_geom] = np.concatenate([np.zeros(3), half])
-        self._refresh_bvh()
+        self._refresh_resized()
         return azimuth, home_yaw
+
+    def _refresh_resized(self):
+        """Bring everything compiled from the family geoms' old sizes up to date: the mover's inertia and centre of mass
+        (a uniform box; its mass is fixed), the solver weights derived from them, and the collision tree."""
+        m, rot = self.model, np.zeros(9)
+        geom = self.mover_geoms[0]  # a family mover is one unrotated box
+        mass, half = m.body_mass[self.mover_body], m.geom_size[geom]
+        box = mass / 3.0 * (np.sum(half ** 2) - half ** 2)
+        mujoco.mju_quat2Mat(rot, m.body_iquat[self.mover_body])  # the compiled iquat permutes the box axes
+        m.body_inertia[self.mover_body] = rot.reshape(3, 3).T ** 2 @ box
+        m.body_ipos[self.mover_body] = m.geom_pos[geom]
+        mujoco.mj_setConst(m, self.const_data)
+        self._refresh_bvh()
 
     def _refresh_bvh(self):
         """Refit the collision tree of the bodies whose geoms a family resized. C MuJoCo culls contacts with bvh_aabb,
@@ -290,8 +304,8 @@ class TaskEnv(CloseCabinetEnv):
             m.geom_size[geom], m.geom_pos[geom] = size, pos
             m.geom_rbound[geom] = np.linalg.norm(size)
             m.geom_aabb[geom] = np.concatenate([np.zeros(3), size])
-        self._refresh_bvh()
         m.jnt_axis[self.joint_ids[0]] = (0.0, 0.0, 1.0)
+        self._refresh_resized()
         spread = m.body_pos[self.fixture_body][:2] - self.cabinet_home[:2]
         x, y = self.cabinet_home[0] + spread[0], -(self.cabinet_home[1] + spread[1])
         cb, sb = np.cos(beta), np.sin(beta)
