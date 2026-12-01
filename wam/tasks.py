@@ -92,7 +92,7 @@ class TaskEnv(CloseCabinetEnv):
     def __init__(self, task="T0", render_mode=None, gated=True, start_spread=0.5,
                  cabinet_spread=(0.1, np.radians(20)), tray_object=True, observe_object=False,
                  energy_penalty=True, wrist_leveler=True, outcome_reward=False, labels=None,
-                 conditioning="descriptor", family=None, ramp_targets=True, accel_weight=0.0):
+                 conditioning="descriptor", family=None, ramp_targets=True, accel_weight=0.0, goal_stop=False):
         spec_ = dict(TASKS[task])
         if family is not None:  # override parts of the family spec (e.g. a held-out band)
             spec_["family"] = {**spec_["family"], **family}
@@ -114,6 +114,7 @@ class TaskEnv(CloseCabinetEnv):
         self.energy_penalty = energy_penalty
         self.wrist_leveler = wrist_leveler
         self.ramp_targets = ramp_targets  # move ctrl linearly to the new target over the substeps, instead of stepping it
+        self.goal_stop = goal_stop  # a drawn goal ("axis") gets a physical stop: the joint's range ends there
         self.accel_weight = accel_weight  # per g of in-plate plate acceleration per control step (encoder-derived)
         self.outcome_reward = outcome_reward
         self.leveler_tuck = 0.0
@@ -325,6 +326,8 @@ class TaskEnv(CloseCabinetEnv):
             _, lo, hi, sign = kind
             self.goal = np.array([sign * self.np_random.uniform(lo, hi)])
             direction = sign * self.model.jnt_axis[self.joint_ids[0]]
+            if self.goal_stop:
+                self.model.jnt_range[self.joint_ids[0], int(sign > 0)] = self.goal[0]
         else:
             _, lo, hi, a_lo, a_hi = kind
             distance = self.np_random.uniform(lo, hi) if hi > lo else lo

@@ -37,7 +37,11 @@ EPISODE_STEPS = 250
 REACH_POINTS = 5
 LEVELER_ITERATIONS = 3
 BATCHED = ("body_pos", "body_quat", "geom_friction", "geom_size", "geom_pos", "geom_rbound", "geom_aabb", "jnt_axis",
-           "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0")
+           "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0", "jnt_range")
+# The one-shot interface (Stage 2, log.md 2026-11-29) drops the constant tilt and the goal distance and rate.
+ONESHOT_OBS = [i for i in range(46) if i not in (28, 35, 36)]
+OCCLUSION = 0.05  # m of surface clearance between links 4-6 and the mover, as scripts/interface_probe.py
+MAX_OFFSET, MAX_YAW, MAX_PITCH = 0.03, np.radians(10.0), np.radians(10.0)
 
 
 @wp.kernel
@@ -118,7 +122,11 @@ def start_pool(n, seed, path=None, workers=1, task="F"):
 
 
 class WarpFamilyEnv:
-    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True, accel_weight=0.0):
+    def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True, accel_weight=0.0,
+                 goal_stop=False, oneshot=None):
+        """`oneshot`: None (46 numbers, perfect live target), "live" or "freeze" (43 numbers, target and direction with a
+        per-episode bias; "freeze" also stops updating them once the forearm is within OCCLUSION of the mover)."""
+        self.goal_stop, self.oneshot = goal_stop and task == "F", oneshot
         self.ramp_targets, self.accel_weight = ramp_targets, accel_weight
         self.n, self.device, self.task = nworld, torch.device(device), task
         c = TaskEnv(task=task, conditioning="contact_fk")
@@ -151,6 +159,7 @@ class WarpFamilyEnv:
         self.ramp_from_t, self.ramp_to_t = t(self.ramp_from), t(self.ramp_to)
         self.body_pos, self.body_quat, self.geom_friction = t(mw.body_pos), t(mw.body_quat), t(mw.geom_friction)
         self.geom_size, self.geom_rbound, self.geom_aabb = t(mw.geom_size), t(mw.geom_rbound), t(mw.geom_aabb)
+        self.jnt_range = t(mw.jnt_range)
         self.geom_pos, self.jnt_axis = t(mw.geom_pos), t(mw.jnt_axis)
         self.body_inertia, self.body_ipos = t(mw.body_inertia), t(mw.body_ipos)
         self.dof_invweight0, self.body_invweight0 = t(mw.dof_invweight0), t(mw.body_invweight0)
@@ -205,6 +214,9 @@ class WarpFamilyEnv:
         self.q_target, self.last_action, self.goal = z(7), z(7), z()
         self.steps = torch.zeros(n, dtype=torch.long, device=dev)
         self.point_velocity = z(3)
+        self.offset, self.yaw, self.pitch = z(3), z(), z()
+        self.held = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.held_target, self.held_direction = z(3), z(3)
         self.start_distance, self.closing, self.valid_closing, self.link_distance = z(), z(), z(), z()
 
     # ---------- geometry ----------
@@ -290,6 +302,13 @@ class WarpFamilyEnv:
     def _obs(self):
         q, qvel = self.qpos[:, :7], self.qvel[:, :7]
         target, direction = self._contact_target()
+        if self.oneshot:
+            target, direction = target + self.offset, self._tilted(direction)
+            if self.oneshot == "freeze":
+                target = torch.where(self.held[:, None], self.held_target, target)
+                direction = torch.where(self.held[:, None], self.held_direction, direction)
+                self.held |= self.link_distance < OCCLUSION
+                self.held_target, self.held_direction = target.clone(), direction.clone()
         dist = self._distance()
         s, sv = self.qpos[:, self.ids["task_q"]], self.qvel[:, self.ids["task_v"]]
         speed = -(sv * (self.goal - s)) / dist.clamp(min=1e-9)
@@ -297,7 +316,16 @@ class WarpFamilyEnv:
                              (dist / self.range)[:, None], (speed / self.range)[:, None]], 1)
         fk = torch.cat([self.xpos[:, self.ids["link4"]], self.geom_xpos[:, self.ids["forearm"]], self.xpos[:, self.ids["link6"]]], 1)
         tilt = torch.full((self.n, 1), TILT_MAX, device=self.device)
-        return torch.cat([q, qvel, self.q_target - q, self.last_action, tilt, contact, fk], 1)
+        obs = torch.cat([q, qvel, self.q_target - q, self.last_action, tilt, contact, fk], 1)
+        return obs[:, ONESHOT_OBS] if self.oneshot else obs
+
+    def _tilted(self, v):
+        """The direction turned by the episode's yaw about the vertical, then by its pitch in its vertical plane."""
+        c, s = torch.cos(self.yaw), torch.sin(self.yaw)
+        x, y, z = c * v[:, 0] - s * v[:, 1], s * v[:, 0] + c * v[:, 1], v[:, 2]
+        flat = torch.sqrt(x * x + y * y).clamp(min=1e-9)
+        elevation = torch.atan2(z, flat) + self.pitch
+        return torch.stack([torch.cos(elevation) * x / flat, torch.cos(elevation) * y / flat, torch.sin(elevation)], 1)
 
     # ---------- reset ----------
 
@@ -337,6 +365,14 @@ class WarpFamilyEnv:
         mover = self.ids["mover"]
         self.body_inertia[idx, mover], self.body_ipos[idx, mover] = p["body_inertia"], p["body_ipos"]
         self.dof_invweight0[idx, self.ids["task_v"]], self.body_invweight0[idx, mover] = p["dof_invweight0"], p["body_invweight0"]
+        if self.goal_stop:
+            self.jnt_range[idx, self.ids["task_j"], 1] = p["goal"][:, 0]
+        if self.oneshot:
+            u = torch.rand(len(idx), 3, generator=self.gen, device=self.device)
+            v = torch.randn(len(idx), 3, generator=self.gen, device=self.device)
+            self.offset[idx] = MAX_OFFSET * u[:, :1] * v / v.norm(dim=1, keepdim=True)
+            self.yaw[idx], self.pitch[idx] = MAX_YAW * (2 * u[:, 1] - 1), MAX_PITCH * (2 * u[:, 2] - 1)
+            self.held[idx] = False
         self.last_action[idx], self.steps[idx] = 0.0, 0
         self.closing[idx], self.valid_closing[idx] = 0.0, 0.0
         self._kinematics()

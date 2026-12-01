@@ -132,3 +132,16 @@ def test_resized_model_matches_one_compiled_at_that_size(task):
         for name, before in fixed.items():
             others = [i for i in range(len(before)) if i != (dof if name == "dof_invweight0" else b)]
             np.testing.assert_allclose(getattr(m, name)[others], before[others], rtol=1e-9, atol=1e-12)
+
+
+def test_goal_stop_holds_the_box_at_its_goal():
+    env = TaskEnv(task="F", conditioning="contact_fk", goal_stop=True)
+    for seed in range(5):
+        env.reset(seed=seed)
+        dof, worst = env.qvel_adr[0], 0.0
+        for _ in range(500):
+            env.data.qfrc_applied[dof] = 150.0
+            mujoco.mj_step(env.model, env.data)
+            worst = max(worst, env.data.qpos[env.qpos_adr[0]] - env.goal[0])
+        env.data.qfrc_applied[dof] = 0.0
+        assert -0.001 < worst < 0.02

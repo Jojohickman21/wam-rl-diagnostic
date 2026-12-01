@@ -51,6 +51,8 @@ def parse():
     p.add_argument("--fixed-std", type=float, default=0.0,
                    help="constant action std (0: learned from 1). With actions clipped to [-1, 1] the entropy bonus "
                         "otherwise inflates std at no cost (W1 reached 5-10). W2a/W2b's --max-std 0.5 was in effect this")
+    p.add_argument("--oneshot", choices=["live", "freeze"], help="43-number noisy-target interface (Stage 2)")
+    p.add_argument("--goal-stop", action="store_true", help="physical stop at family F's goal")
     p.add_argument("--accel-weight", type=float, default=0.0, help="TaskEnv's accel_weight")
     p.add_argument("--tasks", default="F", help="training families joined by '+' (or ','), worlds split evenly: F, H, F+H. "
                    "Use '+' under sbatch: --export splits on commas")
@@ -128,9 +130,9 @@ def main():
                           path=Path(f"runs/warp_pool_v3m_{task}_{args.pool_size}_{args.seed}.npz"))
         print(f"start pool {task}: {len(pool['qpos'])} starts ({time.time() - t0:.0f} s)", flush=True)
         envs.append(WarpFamilyEnv(args.num_envs // len(tasks), pool, device=args.device, seed=args.seed + 1000 * k, task=task,
-                                  accel_weight=args.accel_weight))
+                                  accel_weight=args.accel_weight, goal_stop=args.goal_stop, oneshot=args.oneshot))
     env = envs[0] if len(envs) == 1 else MixedEnv(envs)
-    obs_dim, act_dim = 46, 4
+    obs_dim, act_dim = 43 if args.oneshot else 46, 4
     agent = Agent(obs_dim, act_dim, args.hidden, args.fixed_std or None).to(device)
     optimizer = torch.optim.Adam([p for p in agent.parameters() if p.requires_grad], lr=args.learning_rate, eps=1e-5)
     obs_rms, ret_rms = RunningMeanStd(obs_dim, device), RunningMeanStd((), device)
