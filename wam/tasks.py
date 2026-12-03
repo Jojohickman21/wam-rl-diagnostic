@@ -92,7 +92,8 @@ class TaskEnv(CloseCabinetEnv):
     def __init__(self, task="T0", render_mode=None, gated=True, start_spread=0.5,
                  cabinet_spread=(0.1, np.radians(20)), tray_object=True, observe_object=False,
                  energy_penalty=True, wrist_leveler=True, outcome_reward=False, labels=None,
-                 conditioning="descriptor", family=None, ramp_targets=True, accel_weight=0.0, goal_stop=False):
+                 conditioning="descriptor", family=None, ramp_targets=True, accel_weight=0.0, goal_stop=False,
+                 credit="step"):
         spec_ = dict(TASKS[task])
         if family is not None:  # override parts of the family spec (e.g. a held-out band)
             spec_["family"] = {**spec_["family"], **family}
@@ -114,6 +115,11 @@ class TaskEnv(CloseCabinetEnv):
         self.energy_penalty = energy_penalty
         self.wrist_leveler = wrist_leveler
         self.ramp_targets = ramp_targets  # move ctrl linearly to the new target over the substeps, instead of stepping it
+        # Progress credit: "step" pays a control step's closing when the step-average forearm force passes the gate;
+        # "substep" pays only the closing during physics substeps with forearm contact (> F_MIN, nothing else), so door
+        # motion after a strike isn't paid (decisions/2026-12-02-contact-substep-credit.md).
+        assert credit in ("step", "substep")
+        self.credit = credit
         self.goal_stop = goal_stop  # a drawn goal ("axis") gets a physical stop: the joint's range ends there
         self.accel_weight = accel_weight  # per g of in-plate plate acceleration per control step (encoder-derived)
         self.outcome_reward = outcome_reward
@@ -348,6 +354,8 @@ class TaskEnv(CloseCabinetEnv):
         self.start_angle = self.start_distance
         self.link_distance = self._link_distance()
         self.closing = self.valid_closing = 0.0
+        self.contact_motion = self.positive_motion = 0.0
+        self.step_credited = self.step_positive = 0.0
         self.wrong_contact_steps = 0
         self.returns = dict.fromkeys(REWARD_TERMS, 0.0)
         self.object_point_velocity = self._object_point_velocity()
@@ -475,11 +483,19 @@ class TaskEnv(CloseCabinetEnv):
         distance_before = self._distance()
         forces = np.zeros(len(CONTACT_GROUPS) + 1)
         penetration = 0.0
+        before, self.step_credited, self.step_positive = distance_before, 0.0, 0.0
         for k in range(FRAME_SKIP):
             if self.ramp_targets:
                 self.data.ctrl[:] = previous_target + (k + 1) / FRAME_SKIP * (self.q_target - previous_target)
             mujoco.mj_step(self.model, self.data)
-            forces += self._contact_forces()
+            substep = self._contact_forces()
+            forces += substep
+            after = self._distance()
+            closed = max(before - after, 0.0)
+            self.step_positive += closed
+            if substep[1:4].sum() > F_MIN and substep[0] + substep[4] + substep[5] == 0.0:
+                self.step_credited += closed
+            before = after
             if self.data.ncon:
                 penetration = max(penetration, -self.data.contact.dist.min())
         forces /= FRAME_SKIP
@@ -507,7 +523,13 @@ class TaskEnv(CloseCabinetEnv):
         self.steps += 1
         weight = W_PROGRESS * DOOR_RANGE / self.spec_["range"]
         terms = dict.fromkeys(REWARD_TERMS, 0.0)
-        terms["progress"] = weight * (gate * max(closed, 0.0) - max(-closed, 0.0))
+        self.contact_motion += self.step_credited
+        self.positive_motion += self.step_positive
+        if self.credit == "substep":
+            self.valid_closing += self.step_credited - contact_goal * max(closed, 0.0)  # replace the step-level credit
+            terms["progress"] = weight * (self.step_credited - max(-closed, 0.0))
+        else:
+            terms["progress"] = weight * (gate * max(closed, 0.0) - max(-closed, 0.0))
         if not self.outcome_reward:
             terms["reach"] = W_REACH * (np.exp(-self.link_distance / REACH_SCALE) - np.exp(-distance_before / REACH_SCALE))
             terms["wrong"] = -W_WRONG * (self.gated and wrong > 0.0)
@@ -559,6 +581,7 @@ class TaskEnv(CloseCabinetEnv):
         info["task/distance"] = distance
         info["task/distance_norm"] = distance / self.spec_["range"]
         info["task/success"] = float(distance < self.spec_["tol"])
+        info["task/contact_share"] = self.contact_motion / self.positive_motion if self.positive_motion > 1e-9 else 0.0
         return info
 
 

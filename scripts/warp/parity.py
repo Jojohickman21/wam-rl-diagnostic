@@ -24,7 +24,14 @@ policy_seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 device = sys.argv[3] if len(sys.argv) > 3 else "cpu"
 task = sys.argv[4] if len(sys.argv) > 4 else "F"
 kwargs = dict(arg.split("=") for arg in sys.argv[6:])  # e.g. ramp_targets=1
-kwargs = {k: float(v) for k, v in kwargs.items()}
+def _value(v):
+    try:
+        return float(v)
+    except ValueError:
+        return v
+
+
+kwargs = {k: _value(v) for k, v in kwargs.items()}
 SNAPSHOT_EVERY = 15
 
 exp = sys.argv[5] if len(sys.argv) > 5 else "train_ppo"
@@ -62,7 +69,7 @@ for e in range(episodes):
             f = [info[f"force/door_{g}"] for g in ("upper", "link4", "link5", "link6", "ee")] + [info["force/scene"]]
             snap.update(ctrl_after=c.data.ctrl.copy(), task_q_next=c.data.qpos[c.qpos_adr[0]], task_v_next=c.data.qvel[c.qvel_adr[0]],
                         obs_next=obs.copy(), reward=r, reach=c.returns["reach"] - snap["returns"]["reach"],
-                        accel_term=c.returns["accel"] - snap["returns"]["accel"], link_next=c.link_distance, gate=sum(f[1:4]) > F_MIN and f[0] + f[4] + f[5] == 0.0,
+                        accel_term=c.returns["accel"] - snap["returns"]["accel"], credited=c.step_credited, positive=c.step_positive, link_next=c.link_distance, gate=sum(f[1:4]) > F_MIN and f[0] + f[4] + f[5] == 0.0,
                         success=bool(info["task/success"]), spill=bool(info["task/spill"]), term=term)
             snaps.append(snap)
         if term or t == 249:
@@ -74,7 +81,8 @@ wenv = WarpFamilyEnv(n, start_pool(4, seed=30_000, task=task), device=device, ta
 wenv.reset()
 T = lambda key: torch.as_tensor(np.array([s[key] for s in snaps]), dtype=torch.float32, device=wenv.device)
 wenv.qpos.copy_(T("qpos")), wenv.qvel.copy_(T("qvel")), wenv.qacc_warmstart.copy_(T("warm"))
-wenv.q_target, wenv.last_action, wenv.goal = T("q_target"), T("last_action"), T("goal")[:, 0]
+wenv.q_target, wenv.last_action = T("q_target"), T("last_action")
+wenv.goal.copy_(T("goal")[:, 0])  # in place: the captured graph reads this storage
 wenv.ctrl.copy_(wenv.q_target)
 wenv.closing, wenv.valid_closing, wenv.start_distance = T("closing"), T("valid"), T("start")
 ids = wenv.ids
@@ -122,6 +130,14 @@ print(f"5. reach distance |Δ| (live): median {err.median().item() * 1000:.1f} m
 
 da = (info_w["accel_term"] - T("accel_term")).abs()
 print(f"   accel term |Δ| p99 {torch.quantile(da, 0.99).item():.2e}, max {da.max().item():.2e} (median term {T('accel_term').abs().median().item():.2e})")
+
+if getattr(wenv, "credit", "step") == "substep":
+    cr_c, cr_w = T("credited")[live], wenv.credited_t[live]
+    pos_c, pos_w = T("positive")[live], wenv.positive_t[live]
+    scale = pos_c.clamp(min=1e-6)
+    print(f"   substep credit: |Δ credited| p99 {torch.quantile((cr_w - cr_c).abs(), 0.99).item():.2e}, max {(cr_w - cr_c).abs().max().item():.2e}; "
+          f"credited share C {cr_c.sum().item() / pos_c.sum().item():.3f} vs Warp {cr_w.sum().item() / pos_w.sum().item():.3f}; "
+          f"steps where C credits but Warp doesn't (or the reverse) {int(((cr_c > 1e-6) != (cr_w > 1e-6)).sum())} of {int(live.sum())}")
 
 # Physics only: same states, same joint targets (C's ctrl after its step), 20 Warp substeps, no env code involved.
 import mujoco_warp as mjw  # noqa: E402

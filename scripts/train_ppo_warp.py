@@ -52,6 +52,10 @@ def parse():
                    help="constant action std (0: learned from 1). With actions clipped to [-1, 1] the entropy bonus "
                         "otherwise inflates std at no cost (W1 reached 5-10). W2a/W2b's --max-std 0.5 was in effect this")
     p.add_argument("--oneshot", choices=["live", "freeze"], help="43-number noisy-target interface (Stage 2)")
+    p.add_argument("--credit", choices=["step", "substep"], default="step",
+                   help="progress credit: per control step, or only during forearm-contact substeps")
+    p.add_argument("--recovery", type=float, default=0.0,
+                   help="share of worlds that start from recovery_pool.py's perturbed mid-push states (split over the tasks)")
     p.add_argument("--goal-stop", action="store_true", help="physical stop at family F's goal")
     p.add_argument("--accel-weight", type=float, default=0.0, help="TaskEnv's accel_weight")
     p.add_argument("--tasks", default="F", help="training families joined by '+' (or ','), worlds split evenly: F, H, F+H. "
@@ -121,7 +125,9 @@ def main():
     run.mkdir(parents=True, exist_ok=True)
     tasks = args.tasks.replace(",", "+").split("+")
     print(f"training tasks: {tasks}", flush=True)
-    assert args.num_envs % len(tasks) == 0, "num_envs must split evenly over the tasks"
+    rec_each = int(round(args.num_envs * args.recovery / len(tasks)))
+    normal_each = (args.num_envs - rec_each * len(tasks)) // len(tasks)
+    assert normal_each * len(tasks) + rec_each * len(tasks) == args.num_envs, "num_envs must split evenly over the tasks"
     POOL_BASE = {"F": 1_000_000, "H": 2_000_000}  # reset seeds disjoint from evaluation (50,000 + seed chains)
     envs = []
     for k, task in enumerate(tasks):
@@ -129,8 +135,16 @@ def main():
         pool = start_pool(args.pool_size, seed=POOL_BASE[task] + 100_000 * args.seed, workers=args.pool_workers, task=task,
                           path=Path(f"runs/warp_pool_v3m_{task}_{args.pool_size}_{args.seed}.npz"))
         print(f"start pool {task}: {len(pool['qpos'])} starts ({time.time() - t0:.0f} s)", flush=True)
-        envs.append(WarpFamilyEnv(args.num_envs // len(tasks), pool, device=args.device, seed=args.seed + 1000 * k, task=task,
-                                  accel_weight=args.accel_weight, goal_stop=args.goal_stop, oneshot=args.oneshot))
+        envs.append(WarpFamilyEnv(normal_each, pool, device=args.device, seed=args.seed + 1000 * k, task=task,
+                                  accel_weight=args.accel_weight, goal_stop=args.goal_stop, oneshot=args.oneshot, credit=args.credit))
+    for k, task in enumerate(list(tasks) if rec_each else []):
+        path = Path(f"runs/recovery_pool_{task}_{args.seed}.npz")
+        assert path.exists(), f"{path} missing: make it with scripts/recovery_pool.py"
+        pool = dict(np.load(path))
+        print(f"recovery pool {task}: {len(pool['qpos'])} starts, {rec_each} worlds", flush=True)
+        envs.append(WarpFamilyEnv(rec_each, pool, device=args.device, seed=args.seed + 1000 * (k + 10), task=task,
+                                  accel_weight=args.accel_weight, goal_stop=args.goal_stop, oneshot=args.oneshot, credit=args.credit))
+        tasks.append(task + "rec")
     env = envs[0] if len(envs) == 1 else MixedEnv(envs)
     obs_dim, act_dim = 43 if args.oneshot else 46, 4
     agent = Agent(obs_dim, act_dim, args.hidden, args.fixed_std or None).to(device)

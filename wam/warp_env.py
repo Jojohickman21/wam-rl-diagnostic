@@ -76,29 +76,54 @@ def _ramp_ctrl(previous: wp.array2d(dtype=float), target: wp.array2d(dtype=float
     ctrl[w, j] = previous[w, j] + fraction * (target[w, j] - previous[w, j])
 
 
+@wp.kernel
+def _credit_substep(qpos: wp.array2d(dtype=float), adr: int, goal: wp.array(dtype=float), force: wp.array2d(dtype=float),
+                    force_prev: wp.array2d(dtype=float), previous: wp.array(dtype=float), f_min: float,
+                    credited: wp.array(dtype=float), positive: wp.array(dtype=float)):
+    """TaskEnv's credit="substep" for one substep: this substep's closing counts only with forearm contact > f_min and
+    nothing else touching. force holds the step's running sums, so this substep's force is force - force_prev."""
+    w = wp.tid()
+    allowed = force[w, 1] - force_prev[w, 1] + force[w, 2] - force_prev[w, 2] + force[w, 3] - force_prev[w, 3]
+    wrong = force[w, 0] - force_prev[w, 0] + force[w, 4] - force_prev[w, 4] + force[w, 5] - force_prev[w, 5]
+    distance = wp.abs(qpos[w, adr] - goal[w])
+    closed = previous[w] - distance
+    if closed > 0.0:
+        positive[w] += closed
+        if allowed > f_min and wrong == 0.0:
+            credited[w] += closed
+    previous[w] = distance
+    for i in range(6):
+        force_prev[w, i] = force[w, i]
+
+
 POOL_KEYS = ("qpos", "qvel", "q_target", "goal", "fixture_pos", "fixture_quat", "friction", "geom_size", "geom_pos",
              "geom_rbound", "geom_aabb", "jnt_axis", "body_inertia", "body_ipos", "dof_invweight0", "body_invweight0")
+
+
+def pool_row(env, rows):
+    """Append env's current state and per-episode model values to `rows` (one start)."""
+    g, j = env.family_geoms, env.joint_ids[0]
+    m, d = env.model, env.data
+    rows["qpos"].append(d.qpos.copy()), rows["qvel"].append(d.qvel.copy())
+    rows["q_target"].append(env.q_target.copy()), rows["goal"].append(env.goal.copy())
+    rows["fixture_pos"].append(m.body_pos[env.fixture_body].copy())
+    rows["fixture_quat"].append(m.body_quat[env.fixture_body].copy())
+    rows["friction"].append(m.geom_friction[env.object_geom].copy())
+    rows["geom_size"].append(m.geom_size[g].copy()), rows["geom_pos"].append(m.geom_pos[g].copy())
+    rows["geom_rbound"].append(m.geom_rbound[g].copy()), rows["geom_aabb"].append(m.geom_aabb[g].reshape(-1, 2, 3).copy())
+    rows["jnt_axis"].append(m.jnt_axis[j].copy())
+    b = env.mover_body
+    rows["body_inertia"].append(m.body_inertia[b].copy()), rows["body_ipos"].append(m.body_ipos[b].copy())
+    rows["dof_invweight0"].append(m.dof_invweight0[m.jnt_dofadr[j]]), rows["body_invweight0"].append(m.body_invweight0[b].copy())
 
 
 def _draw_starts(args):
     task, seeds = args
     env = TaskEnv(task=task, conditioning="contact_fk")
-    g, j = env.family_geoms, env.joint_ids[0]
     rows = {k: [] for k in POOL_KEYS}
     for s in seeds:
         env.reset(seed=int(s))
-        m, d = env.model, env.data
-        rows["qpos"].append(d.qpos.copy()), rows["qvel"].append(d.qvel.copy())
-        rows["q_target"].append(env.q_target.copy()), rows["goal"].append(env.goal.copy())
-        rows["fixture_pos"].append(m.body_pos[env.fixture_body].copy())
-        rows["fixture_quat"].append(m.body_quat[env.fixture_body].copy())
-        rows["friction"].append(m.geom_friction[env.object_geom].copy())
-        rows["geom_size"].append(m.geom_size[g].copy()), rows["geom_pos"].append(m.geom_pos[g].copy())
-        rows["geom_rbound"].append(m.geom_rbound[g].copy()), rows["geom_aabb"].append(m.geom_aabb[g].reshape(-1, 2, 3).copy())
-        rows["jnt_axis"].append(m.jnt_axis[j].copy())
-        b = env.mover_body
-        rows["body_inertia"].append(m.body_inertia[b].copy()), rows["body_ipos"].append(m.body_ipos[b].copy())
-        rows["dof_invweight0"].append(m.dof_invweight0[m.jnt_dofadr[j]]), rows["body_invweight0"].append(m.body_invweight0[b].copy())
+        pool_row(env, rows)
     return {k: np.array(v) for k, v in rows.items()}
 
 
@@ -123,10 +148,12 @@ def start_pool(n, seed, path=None, workers=1, task="F"):
 
 class WarpFamilyEnv:
     def __init__(self, nworld, pool, device="cuda:0", seed=0, nconmax=48, njmax=256, task="F", ramp_targets=True, accel_weight=0.0,
-                 goal_stop=False, oneshot=None):
+                 goal_stop=False, oneshot=None, credit="step"):
         """`oneshot`: None (46 numbers, perfect live target), "live" or "freeze" (43 numbers, target and direction with a
         per-episode bias; "freeze" also stops updating them once the forearm is within OCCLUSION of the mover)."""
         self.goal_stop, self.oneshot = goal_stop and task == "F", oneshot
+        assert credit in ("step", "substep")
+        self.credit = credit  # TaskEnv's credit: "substep" pays only closing during forearm-contact substeps
         self.ramp_targets, self.accel_weight = ramp_targets, accel_weight
         self.n, self.device, self.task = nworld, torch.device(device), task
         c = TaskEnv(task=task, conditioning="contact_fk")
@@ -142,6 +169,9 @@ class WarpFamilyEnv:
             self.force_sum = wp.zeros((nworld, len(CONTACT_GROUPS) + 1), dtype=float)
             self.ramp_from = wp.zeros((nworld, 7), dtype=float)
             self.ramp_to = wp.zeros((nworld, 7), dtype=float)
+            self.goal_wp, self.distance_wp = wp.zeros(nworld, dtype=float), wp.zeros(nworld, dtype=float)
+            self.credited, self.positive = wp.zeros(nworld, dtype=float), wp.zeros(nworld, dtype=float)
+            self.force_prev = wp.zeros((nworld, len(CONTACT_GROUPS) + 1), dtype=float)
             self.group_wp = wp.array(np.asarray(c.geom_group, dtype=np.int32), dtype=int)
             mover_mask = np.zeros(m.ngeom, dtype=np.int32)
             mover_mask[list(c.mover_geoms)] = 1
@@ -156,6 +186,8 @@ class WarpFamilyEnv:
         self.con_force = t(self.contact_force)
         self.ik_qpos, self.ik_xmat, self.ik_xaxis = t(ik.qpos), t(ik.xmat), t(ik.xaxis)
         self.force_sum_t = t(self.force_sum)
+        self.goal, self.distance_t = t(self.goal_wp), t(self.distance_wp)
+        self.credited_t, self.positive_t = t(self.credited), t(self.positive)
         self.ramp_from_t, self.ramp_to_t = t(self.ramp_from), t(self.ramp_to)
         self.body_pos, self.body_quat, self.geom_friction = t(mw.body_pos), t(mw.body_quat), t(mw.geom_friction)
         self.geom_size, self.geom_rbound, self.geom_aabb = t(mw.geom_size), t(mw.geom_rbound), t(mw.geom_aabb)
@@ -211,7 +243,7 @@ class WarpFamilyEnv:
 
         n = nworld
         z = lambda *s: torch.zeros(n, *s, device=dev)
-        self.q_target, self.last_action, self.goal = z(7), z(7), z()
+        self.q_target, self.last_action = z(7), z(7)  # self.goal is a view of goal_wp, which the captured graph reads
         self.steps = torch.zeros(n, dtype=torch.long, device=dev)
         self.point_velocity = z(3)
         self.offset, self.yaw, self.pitch = z(3), z(), z()
@@ -406,6 +438,10 @@ class WarpFamilyEnv:
     def _substeps(self):
         """FRAME_SKIP physics steps with TaskEnv's per-substep contact-force sum (captured as one graph)."""
         self.force_sum.zero_()
+        if self.credit == "substep":
+            self.force_prev.zero_()
+            self.credited.zero_()
+            self.positive.zero_()
         for k in range(FRAME_SKIP):
             if self.ramp_targets:
                 wp.launch(_ramp_ctrl, dim=(self.n, 7), inputs=[self.ramp_from, self.ramp_to, (k + 1) / FRAME_SKIP, self.d.ctrl])
@@ -414,6 +450,10 @@ class WarpFamilyEnv:
             wp.launch(_accumulate_forces, dim=self.d.naconmax,
                       inputs=[self.d.nacon, self.d.contact.geom, self.d.contact.worldid, self.contact_force, self.group_wp,
                               self.mover_wp, self.ids["obj"], len(CONTACT_GROUPS), self.force_sum])
+            if self.credit == "substep":
+                wp.launch(_credit_substep, dim=self.n,
+                          inputs=[self.d.qpos, self.ids["task_q"], self.goal_wp, self.force_sum, self.force_prev,
+                                  self.distance_wp, F_MIN, self.credited, self.positive])
 
     def _forces(self):
         """Torch reference for one substep (parity checks): same rule as _accumulate_forces."""
@@ -444,6 +484,7 @@ class WarpFamilyEnv:
         self.ctrl.copy_(self.q_target)
 
         distance_before = self._distance()
+        self.distance_t.copy_(distance_before)
         with wp.ScopedStream(self.stream) if self.stream else _null():
             wp.capture_launch(self.substep_graph)
         forces = self.force_sum_t / FRAME_SKIP
@@ -453,10 +494,11 @@ class WarpFamilyEnv:
         allowed, wrong = forces[:, 1:4].sum(1), forces[:, 0] + forces[:, 4] + forces[:, 5]
         contact_goal = (allowed > F_MIN) & (wrong == 0.0)
         self.closing += closed.clamp(min=0)
-        self.valid_closing += contact_goal * closed.clamp(min=0)
+        paid = self.credited_t.clone() if self.credit == "substep" else contact_goal * closed.clamp(min=0)
+        self.valid_closing += paid
         link_before, self.link_distance = self.link_distance, self._link_distance()
         weight = W_PROGRESS * DOOR_RANGE / self.range
-        reward = (weight * (contact_goal * closed.clamp(min=0) - (-closed).clamp(min=0))
+        reward = (weight * (paid - (-closed).clamp(min=0))
                   + W_REACH * (torch.exp(-self.link_distance / REACH_SCALE) - torch.exp(-link_before / REACH_SCALE))
                   - W_WRONG * (wrong > 0)
                   - W_FORCE * ((allowed + wrong - F_MAX).clamp(min=0) / F_MAX).clamp(max=1.0)

@@ -145,3 +145,35 @@ def test_goal_stop_holds_the_box_at_its_goal():
             worst = max(worst, env.data.qpos[env.qpos_adr[0]] - env.goal[0])
         env.data.qfrc_applied[dof] = 0.0
         assert -0.001 < worst < 0.02
+
+
+@pytest.mark.parametrize("task", ["H", "F"])
+def test_substep_credit_changes_only_the_reward(task):
+    """A scripted forearm push: credit="substep" leaves physics and observations identical, pays at most what the step
+    credit pays, and pays exactly the closing during forearm-contact substeps."""
+    for seed in range(10):  # a scene where the scripted push reaches the object
+        runs, info = _scripted_push(task, seed)
+        if info["task/contact_share"] > 0:
+            break
+    assert 0.0 < info["task/contact_share"] <= 1.0
+    assert runs[1].returns["progress"] <= runs[0].returns["progress"] + 1e-9
+    assert runs[1].valid_closing == pytest.approx(runs[1].contact_motion)
+
+
+def _scripted_push(task, seed):
+    runs = [TaskEnv(task=task, conditioning="contact_fk", credit=c) for c in ("step", "substep")]
+    for env in runs:
+        env.reset(seed=seed)
+    m, d = runs[0].model, runs[0].data
+    jac = np.zeros((3, m.nv))
+    for _ in range(150):
+        target, _ = runs[0].contact_target()
+        point = d.geom_xpos[runs[0].forearm_geom]
+        mujoco.mj_jac(m, d, jac, None, point, int(m.geom_bodyid[runs[0].forearm_geom]))
+        a = np.clip(30 * jac[:, :4].T @ (target - point), -1, 1)
+        (o1, r1, done, _, i1), (o2, r2, _, _, i2) = (env.step(a) for env in runs)
+        np.testing.assert_array_equal(o1, o2)
+        np.testing.assert_array_equal(runs[0].data.qpos, runs[1].data.qpos)
+        if done:
+            break
+    return runs, i2

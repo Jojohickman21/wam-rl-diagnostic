@@ -119,7 +119,8 @@ def run_policy(arm, task, exp, seed, evalstarts):
             for _ in range(25):
                 obs, *_ = env.step(act(obs))
                 overshoot = max(overshoot, float(sign * (env.data.qpos[env.qpos_adr[0]] - env.goal[0])))
-        rows.append((info["task/success"], info["task/valid_fraction"], info["task/spill"], float(not done), overshoot))
+        rows.append((info["task/success"], info["task/valid_fraction"], info["task/spill"], float(not done), overshoot,
+                     info.get("task/contact_share", np.nan)))
     return np.array(rows)
 
 
