@@ -6,3 +6,4 @@ artifacts/
 runs/
 wandb/
 .DS_Store
+typings/
